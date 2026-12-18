@@ -1,0 +1,185 @@
+gsplat SYCL/XPU build notes
+===========================
+Machine: Intel Arc iGPU (Core Ultra 7 255H), conda env "gsplat" (Python 3.12),
+torch 2.15.0+xpu (pip runtime: intel-cmplr-lib-ur / intel-sycl-rt 2026.1.2),
+oneAPI installed at ~/intel/oneapi (only compiler 2026.2 so far).
+
+GOAL
+  pip install --extra-index-url=https://download.pytorch.org/whl/xpu .
+  then run examples/benchmarks/basic.sh on XPU.
+
+
+PROBLEMS FOUND (in order) AND FIXES
+-----------------------------------
+1. "torch can only be initialized once per process" + "Configuring for CUDA build"
+   - pip builds in an isolated temp venv (PEP 517/518). pyproject.toml (repo
+     root) lists "torch" in [build-system] requires, so pip installs ANOTHER
+     torch there. setup.py does `import torch` inside try/except ImportError;
+     the import failed, has_xpu stayed False -> CUDA path; the second import in
+     get_ext() raised the "initialized once" error.
+   - Fix: build without isolation, force SYCL:
+       BUILD_SYCL=1 pip install --no-build-isolation .
+     (then you must install build deps yourself: pip install pybind11 cmake wheel)
+
+2. torch itself failed to import after `source setvars.sh`
+   - Error: libsycl.so.9: undefined symbol urKernelSetArgLocal, version LIBUR_LOADER_0.12
+   - Cause: setvars.sh puts system oneAPI 2026.2 libs on LD_LIBRARY_PATH;
+     torch's pip libsycl (2026.1.2) then mixes with the 2026.2 libur_loader.
+   - Fix: do NOT source setvars.sh. Only add the compiler to PATH and set
+     CMPLR_ROOT; unset LD_LIBRARY_PATH.
+
+3. CMake: "icx is not a full path and was not found in the PATH"
+   - gsplat/sycl/CMakeLists.txt hardcodes icx. Put <oneapi>/compiler/<ver>/bin
+     on PATH. (oneAPI is in ~/intel/oneapi, there is no /opt/intel/oneapi.)
+
+4. CMake: "Failed to retrieve configuration from Python ... torch and pybind11"
+   - (a) pybind11 not installed in the env (isolation off) -> pip install pybind11
+   - (b) CMake find_package(Python) picked base conda python3.14, not the env's
+     3.12. Fixed in setup.py: added
+         f"-DPython_EXECUTABLE={sys.executable}",
+     to cmake_args. Also delete build/ to drop the stale CMakeCache.
+
+5. CMake: "Your installed Caffe2 version uses XPU but I cannot find the XPU runtime libraries"
+   - torch's CMake needs the SYCL toolkit location: export CMPLR_ROOT=<oneapi>/compiler/<ver>
+
+6. Compile error: 'glm/gtc/type_ptr.hpp' file not found
+   - GLM git submodule not checked out: git submodule update --init
+
+   -> After 1-6 the wheel built and installed OK (with icx 2026.2).
+
+7. examples: AttributeError: module 'torch.xpu' has no attribute '_device'
+   - Neither torch.xpu nor torch.cuda has _device. Replaced
+     torch_acc._device(...) with torch_acc._get_device(...) in:
+       examples/simple_trainer.py, examples/simple_trainer_2dgs.py,
+       profiling/batch.py, profiling/main.py
+     (image_fitting.py already used _get_device.)
+
+8. OPEN ISSUE: ImportError "Unable to find compiled sycl kernels package"
+   - Real error: gsplat_sycl_kernels.so: undefined symbol
+     sycl::_V1::detail::reportAdjustedRange(unsigned long, unsigned long, unsigned long)
+   - Cause: extension compiled with icx 2026.2, but at runtime torch loads the
+     pip libsycl 2026.1.2 (older, lacks that symbol). docs/Intel_XPU.md says the
+     oneAPI toolkit version must MATCH the one PyTorch XPU was built with
+     (check: pip show intel-cmplr-lib-ur).
+   - Running everything on the 2026.2 runtime does not work either: it conflicts
+     with torch's libsycl, and with LD_PRELOAD the Level Zero adapter in 2026.2
+     does not see the GPU ("No XPU devices are available"; sycl-ls shows only
+     OpenCL devices).
+   - DECISION: option A - install the oneAPI 2026.1.x DPC++/C++ compiler
+     (installing manually, see below).
+
+
+TODO: INSTALL oneAPI 2026.1 (manual)
+------------------------------------
+  # download offline installer for "Intel oneAPI DPC++/C++ Compiler 2026.1.x" (Linux)
+  # from Intel's oneAPI toolkit archive page
+  sh ./intel-dpcpp-cpp-compiler-2026.1.*_offline.sh -a --silent --eula accept \
+     --install-dir $HOME/intel/oneapi
+  ls ~/intel/oneapi/compiler/                    # expect 2026.1 2026.2 latest
+  ~/intel/oneapi/compiler/2026.1/bin/icx --version
+
+
+WORKING BUILD RECIPE (once the matching compiler is installed)
+--------------------------------------------------------------
+  export PATH=$HOME/miniforge3/envs/gsplat/bin:$HOME/intel/oneapi/compiler/2026.1/bin:$PATH
+  export CMPLR_ROOT=$HOME/intel/oneapi/compiler/2026.1
+  unset LD_LIBRARY_PATH LD_PRELOAD
+  which icx                                  # must be .../compiler/2026.1/bin/icx
+  pip install pybind11 cmake wheel           # one time
+  git submodule update --init                # one time
+  cd ~/gsplat && rm -rf build
+  BUILD_SYCL=1 pip install --no-build-isolation .
+
+VERIFY
+  cd /tmp
+  python -I -c "import torch; from gsplat import gsplat_sycl_kernels; print('ok', torch.xpu.is_available())"
+  cd ~/gsplat/examples && bash benchmarks/basic.sh
+
+
+FILES CHANGED IN THE REPO (uncommitted)
+  setup.py                        (+ -DPython_EXECUTABLE)
+  examples/simple_trainer.py      (_device -> _get_device)
+  examples/simple_trainer_2dgs.py (_device -> _get_device)
+  profiling/batch.py, profiling/main.py (_device -> _get_device)
+  gsplat/cuda/csrc/third_party/glm (submodule checked out)
+
+MINOR
+  benchmarks/basic.sh uses CUDA_VISIBLE_DEVICES=0 which has no effect on XPU
+  (XPU equivalent: ZE_AFFINITY_MASK=0).
+
+
+UPDATE: 2026.1 compiler no longer downloadable -> try upgrading pip SYCL runtime to 2026.2.1
+===========================================================================================
+Intel only offers 2026.2.1 for download now (no directory listing on
+registrationcenter-download.intel.com, UUIDs not guessable). Instead of matching the
+compiler to torch, move the pip runtime up to the 2026.2 compiler we already have.
+UNTESTED: torch pins ==2026.1.2 (pip will warn), and the system 2026.2 Level Zero
+adapter did not see the GPU earlier; the pip packages ship their own adapters.
+
+Do it in a CLONE so the working env stays intact:
+
+  conda create -n gsplat226 --clone gsplat
+  conda activate gsplat226
+
+  pip install --no-deps --upgrade \
+    intel-sycl-rt==2026.2.1 intel-cmplr-lib-rt==2026.2.1 \
+    intel-cmplr-lib-ur==2026.2.1 intel-cmplr-lic-rt==2026.2.1 \
+    dpcpp-cpp-rt==2026.2.1 intel-opencl-rt==2026.2.1 intel-openmp==2026.2.1
+  # if a version is not found:  pip index versions <package>
+
+  # 1) torch still sees the GPU?
+  python -I -c "import torch; x=torch.randn(8,device='xpu'); print(torch.xpu.get_device_name(0))"
+
+  # 2) rebuild gsplat with the 2026.2 compiler (clean env, no setvars.sh)
+  export PATH=$HOME/miniforge3/envs/gsplat226/bin:$HOME/intel/oneapi/compiler/2026.2/bin:$PATH
+  export CMPLR_ROOT=$HOME/intel/oneapi/compiler/2026.2
+  unset LD_LIBRARY_PATH LD_PRELOAD
+  cd ~/gsplat && rm -rf build
+  BUILD_SYCL=1 pip install --no-build-isolation .
+
+  # 3) kernels import?
+  cd /tmp && python -I -c "import torch; from gsplat import gsplat_sycl_kernels; print('ok')"
+
+Fallbacks if it fails:
+  - apt pinned 2026.1:  apt list -a intel-oneapi-compiler-dpcpp-cpp
+                        sudo apt install intel-oneapi-compiler-dpcpp-cpp=2026.1.1-325
+  - a torch XPU build made for oneAPI 2026.2 (nightly wheel?) - not yet checked.
+
+
+RESULT: upgrading the pip SYCL runtime to 2026.2.1 WORKED (done directly in env "gsplat")
+=======================================================================================
+No clone needed. Commands (run in the gsplat env, clean library path):
+
+  conda activate gsplat
+  which python pip                         # must be under envs/gsplat
+  unset LD_LIBRARY_PATH LD_PRELOAD
+
+  pip install --no-deps --upgrade \
+    intel-sycl-rt==2026.2.1 intel-cmplr-lib-rt==2026.2.1 \
+    intel-cmplr-lib-ur==2026.2.1 intel-cmplr-lic-rt==2026.2.1 \
+    dpcpp-cpp-rt==2026.2.1 intel-opencl-rt==2026.2.1 intel-openmp==2026.2.1
+
+  pip list | grep -i "intel-sycl-rt\|intel-cmplr-lib-ur"     # 2026.2.1
+
+Checks:
+  python -I -c "import torch; x=torch.randn(8,device='xpu'); print(torch.xpu.get_device_name(0))"
+  python -I -c "from gsplat import gsplat_sycl_kernels; print('kernels ok')"
+
+Smoke test (100 steps, ~30 s on Arc iGPU, ~8 it/s):
+  cd ~/gsplat/examples
+  python simple_trainer.py default --max_steps 100 --eval_steps -1 --save_steps 100 \
+    --disable_viewer --data_factor 4 --data_dir data/360_v2/garden/ --result_dir /tmp/gs_smoke
+  ls /tmp/gs_smoke/ckpts
+
+Then the full benchmark:  cd ~/gsplat/examples && rm -rf results/benchmark && bash benchmarks/basic.sh
+
+Roll back (restore torch's pinned 2026.1.2 runtime):
+  pip install --no-deps intel-sycl-rt==2026.1.2 intel-cmplr-lib-rt==2026.1.2 \
+    intel-cmplr-lib-ur==2026.1.2 intel-cmplr-lic-rt==2026.1.2 \
+    dpcpp-cpp-rt==2026.1.2 intel-opencl-rt==2026.1.2 intel-openmp==2026.1.2
+
+Notes:
+  - pip will warn that torch 2.15.0+xpu requires ==2026.1.2; that is expected.
+  - The gsplat extension was compiled with icx 2026.2 (build recipe above); the
+    2026.2.1 runtime now matches it.
+  - Do not `source setvars.sh` or export oneAPI LD_LIBRARY_PATH when running gsplat.
