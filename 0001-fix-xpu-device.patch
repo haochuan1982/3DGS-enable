@@ -1,0 +1,98 @@
+From a510db227bf9121e37429a1feacfad20f454f8f3 Mon Sep 17 00:00:00 2001
+From: "Martin, Chen" <haochuan.z.chen@intel.com>
+Date: Thu, 17 Dec 2026 07:49:40 +0000
+Subject: [PATCH] fix xpu device
+
+---
+ examples/simple_trainer.py      | 4 ++--
+ examples/simple_trainer_2dgs.py | 4 ++--
+ profiling/batch.py              | 2 +-
+ profiling/main.py               | 2 +-
+ setup.py                        | 1 +
+ 5 files changed, 7 insertions(+), 6 deletions(-)
+
+diff --git a/examples/simple_trainer.py b/examples/simple_trainer.py
+index 0f46d2b..06f3df4 100644
+--- a/examples/simple_trainer.py
++++ b/examples/simple_trainer.py
+@@ -228,7 +228,7 @@ def create_splats_with_optimizers(
+     visible_adam: bool = False,
+     batch_size: int = 1,
+     feature_dim: Optional[int] = None,
+-    device: str = torch_acc._device(0).type,
++    device: str = torch_acc._get_device(0).type,
+     world_rank: int = 0,
+     world_size: int = 1,
+ ) -> Tuple[torch.nn.ParameterDict, Dict[str, torch.optim.Optimizer]]:
+@@ -314,7 +314,7 @@ class Runner:
+         self.world_rank = world_rank
+         self.local_rank = local_rank
+         self.world_size = world_size
+-        self.device = str(torch_acc._device(local_rank))
++        self.device = str(torch_acc._get_device(local_rank))
+ 
+         # Where to dump results.
+         os.makedirs(cfg.result_dir, exist_ok=True)
+diff --git a/examples/simple_trainer_2dgs.py b/examples/simple_trainer_2dgs.py
+index 2afda11..84b6236 100644
+--- a/examples/simple_trainer_2dgs.py
++++ b/examples/simple_trainer_2dgs.py
+@@ -195,7 +195,7 @@ def create_splats_with_optimizers(
+     sparse_grad: bool = False,
+     batch_size: int = 1,
+     feature_dim: Optional[int] = None,
+-    device: str = torch_acc._device(0).type,
++    device: str = torch_acc._get_device(0).type,
+ ) -> Tuple[torch.nn.ParameterDict, Dict[str, torch.optim.Optimizer]]:
+     if init_type == "sfm":
+         points = torch.from_numpy(parser.points).float()
+@@ -258,7 +258,7 @@ class Runner:
+         set_random_seed(42)
+ 
+         self.cfg = cfg
+-        self.device = torch_acc._device(0).type
++        self.device = torch_acc._get_device(0).type
+ 
+         # Where to dump results.
+         os.makedirs(cfg.result_dir, exist_ok=True)
+diff --git a/profiling/batch.py b/profiling/batch.py
+index 67b5184..9f0ac5f 100644
+--- a/profiling/batch.py
++++ b/profiling/batch.py
+@@ -23,7 +23,7 @@ RESOLUTIONS = {
+     "4k": (3840, 2160),
+ }
+ 
+-device = torch_acc._device(0)
++device = torch_acc._get_device(0)
+ 
+ 
+ def timeit(repeats: int, f: Callable, *args, **kwargs) -> float:
+diff --git a/profiling/main.py b/profiling/main.py
+index e4e636c..6d7c33f 100644
+--- a/profiling/main.py
++++ b/profiling/main.py
+@@ -24,7 +24,7 @@ RESOLUTIONS = {
+     "4k": (3840, 2160),
+ }
+ 
+-device = torch_acc._device(0)
++device = torch_acc._get_device(0)
+ 
+ 
+ def timeit(repeats: int, f: Callable, *args, **kwargs) -> float:
+diff --git a/setup.py b/setup.py
+index 0a9a78e..92b44e0 100644
+--- a/setup.py
++++ b/setup.py
+@@ -62,6 +62,7 @@ def get_ext():
+                 "-G",
+                 "Ninja",
+                 f"-DCMAKE_BUILD_TYPE={cfg}",
++                f"-DPython_EXECUTABLE={sys.executable}",
+                 f"-DCMAKE_LIBRARY_OUTPUT_DIRECTORY={os.path.join(install_dir, 'gsplat')}",
+                 sycl_dir,
+             ]
+-- 
+2.43.0
+
